@@ -1,0 +1,966 @@
+import 'dart:math';
+import '../models/enums.dart';
+import '../models/player.dart';
+import '../models/game_models.dart';
+
+class BallResult {
+  final BallOutcome outcome;
+  final int runs;
+  final WicketType? wicketType;
+  final String? fielderId;
+  final String? dismissedPlayerId;
+  final ExtraType extraType;
+  final String commentary;
+  final bool isFreeHit;
+
+  BallResult({
+    required this.outcome,
+    required this.runs,
+    this.wicketType,
+    this.fielderId,
+    this.dismissedPlayerId,
+    this.extraType = ExtraType.none,
+    required this.commentary,
+    this.isFreeHit = false,
+  });
+}
+
+class InningsState {
+  int totalRuns = 0;
+  int wickets = 0;
+  int currentOver = 1;
+  int ballInOver = 0;
+  int legalDeliveries = 0;
+  int extras = 0;
+  List<BallResult> balls = [];
+  List<OverSummary> overSummaries = [];
+
+  int currentBatterIndex = 0;
+  int nonStrikerIndex = 1;
+  int nextBatterIndex = 2;
+
+  Map<String, BatterInningsStats> batterStats = {};
+  Map<String, BowlerInningsStats> bowlerStats = {};
+  List<PartnershipEntry> partnerships = [];
+  int partnershipRuns = 0;
+  int partnershipBalls = 0;
+
+  double get currentRunRate => legalDeliveries > 0 ? (totalRuns / (legalDeliveries / 6)) : 0;
+  double get oversCompleted {
+    final full = legalDeliveries ~/ 6;
+    final rem = legalDeliveries % 6;
+    return full + (rem / 10);
+  }
+
+  String get oversDisplay {
+    final full = legalDeliveries ~/ 6;
+    final rem = legalDeliveries % 6;
+    return '$full.$rem';
+  }
+
+  bool get isComplete => wickets >= 10 || legalDeliveries >= 120;
+}
+
+class BatterInningsStats {
+  String playerId;
+  int runs = 0;
+  int ballsFaced = 0;
+  int fours = 0;
+  int sixes = 0;
+  bool isOut = false;
+  WicketType? dismissalType;
+  String? bowlerOnDismissal;
+
+  BatterInningsStats({required this.playerId});
+
+  double get strikeRate => ballsFaced > 0 ? (runs / ballsFaced) * 100 : 0;
+}
+
+class BowlerInningsStats {
+  String playerId;
+  int ballsBowled = 0;
+  int runsConceded = 0;
+  int wickets = 0;
+  int extras = 0;
+  int dots = 0;
+  int fours = 0;
+  int sixes = 0;
+  List<int> overRuns = [];
+
+  BowlerInningsStats({required this.playerId});
+
+  int get oversBowledComplete => ballsBowled ~/ 6;
+  String get oversDisplay {
+    final full = ballsBowled ~/ 6;
+    final rem = ballsBowled % 6;
+    return '$full.$rem';
+  }
+  double get economy => ballsBowled > 0 ? (runsConceded / (ballsBowled / 6)) : 0;
+  bool get canBowlMore => oversBowledComplete < 4;
+}
+
+class OverSummary {
+  int overNum;
+  String bowlerId;
+  int runs;
+  int wickets;
+  List<String> ballResults; // "0", "1", "4", "6", "W", "Wd", "Nb"
+
+  OverSummary({
+    required this.overNum,
+    required this.bowlerId,
+    this.runs = 0,
+    this.wickets = 0,
+    List<String>? ballResults,
+  }) : ballResults = ballResults ?? [];
+}
+
+class PartnershipEntry {
+  String batter1Id;
+  String batter2Id;
+  int runs;
+  int balls;
+  int wicket; // which wicket fell
+
+  PartnershipEntry({
+    required this.batter1Id,
+    required this.batter2Id,
+    this.runs = 0,
+    this.balls = 0,
+    required this.wicket,
+  });
+}
+
+class MatchResult {
+  final InningsState innings1;
+  final InningsState innings2;
+  final String winnerTeamId;
+  final int winMargin;
+  final WinType winType;
+  final List<PlayerMatchStats> playerStats;
+
+  MatchResult({
+    required this.innings1,
+    required this.innings2,
+    required this.winnerTeamId,
+    required this.winMargin,
+    required this.winType,
+    required this.playerStats,
+  });
+}
+
+class MatchEngine {
+  late Random _rng;
+  late List<Player> _battingTeam;
+  late List<Player> _bowlingTeam;
+  late List<int> _battingOrder;
+  late PitchType _pitchType;
+  late Weather _weather;
+  int? _target;
+  late InningsState _state;
+
+  final CommentaryEngine _commentary = CommentaryEngine();
+
+  InningsState simulateInnings({
+    required List<Player> battingTeam,
+    required List<int> battingOrder,
+    required List<Player> bowlingTeam,
+    required PitchType pitchType,
+    required Weather weather,
+    required bool isHomeTeam,
+    int? target,
+    int? seed,
+  }) {
+    _rng = Random(seed);
+    _battingTeam = battingTeam;
+    _bowlingTeam = bowlingTeam;
+    _battingOrder = battingOrder;
+    _pitchType = pitchType;
+    _weather = weather;
+    _target = target;
+    _state = InningsState();
+
+    // Init first two batters
+    final b1 = _battingTeam[_battingOrder[0]];
+    final b2 = _battingTeam[_battingOrder[1]];
+    _state.batterStats[b1.id] = BatterInningsStats(playerId: b1.id);
+    _state.batterStats[b2.id] = BatterInningsStats(playerId: b2.id);
+    _state.currentBatterIndex = 0;
+    _state.nonStrikerIndex = 1;
+    _state.nextBatterIndex = 2;
+    _state.partnerships.add(PartnershipEntry(
+      batter1Id: b1.id, batter2Id: b2.id, wicket: 1,
+    ));
+
+    String? currentBowlerId;
+    String? previousBowlerId;
+
+    for (int over = 1; over <= 20; over++) {
+      _state.currentOver = over;
+      _state.ballInOver = 0;
+
+      final bowler = _selectBowler(over, previousBowlerId);
+      currentBowlerId = bowler.id;
+      if (!_state.bowlerStats.containsKey(bowler.id)) {
+        _state.bowlerStats[bowler.id] = BowlerInningsStats(playerId: bowler.id);
+      }
+
+      final overSummary = OverSummary(overNum: over, bowlerId: bowler.id);
+      int ballsThisOver = 0;
+
+      while (ballsThisOver < 6) {
+        if (_state.isComplete) break;
+        if (_target != null && _state.totalRuns >= _target!) break;
+
+        final batter = _getCurrentBatter();
+        final result = _simulateBall(batter, bowler, over);
+        _state.balls.add(result);
+
+        // Update stats
+        _applyBallResult(result, batter, bowler, overSummary);
+
+        if (result.extraType == ExtraType.wide || result.extraType == ExtraType.noball) {
+          // Don't count as legal delivery
+          overSummary.ballResults.add(result.extraType == ExtraType.wide ? 'Wd' : 'Nb');
+        } else {
+          ballsThisOver++;
+          _state.legalDeliveries++;
+          _state.ballInOver = ballsThisOver;
+
+          if (result.outcome == BallOutcome.wicket) {
+            overSummary.ballResults.add('W');
+          } else if (result.outcome == BallOutcome.four) {
+            overSummary.ballResults.add('4');
+          } else if (result.outcome == BallOutcome.six) {
+            overSummary.ballResults.add('6');
+          } else {
+            overSummary.ballResults.add('${result.runs}');
+          }
+        }
+
+        if (_target != null && _state.totalRuns >= _target!) break;
+      }
+
+      overSummary.runs = _state.bowlerStats[bowler.id]!.overRuns.isNotEmpty
+          ? _state.bowlerStats[bowler.id]!.overRuns.last : 0;
+      _state.overSummaries.add(overSummary);
+      previousBowlerId = currentBowlerId;
+
+      // Rotate strike at end of over
+      _rotateStrike();
+
+      if (_state.isComplete) break;
+      if (_target != null && _state.totalRuns >= _target!) break;
+    }
+
+    return _state;
+  }
+
+  Player _getCurrentBatter() {
+    return _battingTeam[_battingOrder[_state.currentBatterIndex]];
+  }
+
+  Player _getNonStriker() {
+    return _battingTeam[_battingOrder[_state.nonStrikerIndex]];
+  }
+
+  Player _selectBowler(int over, String? previousBowlerId) {
+    final phase = MatchPhaseExt.fromOver(over);
+    List<Player> eligible = _bowlingTeam.where((p) {
+      if (!p.canBowl) return false;
+      final stats = _state.bowlerStats[p.id];
+      if (stats != null && !stats.canBowlMore) return false;
+      if (p.id == previousBowlerId) return false; // can't bowl consecutive overs
+      return true;
+    }).toList();
+
+    if (eligible.isEmpty) {
+      // Fallback: allow any bowler except consecutive
+      eligible = _bowlingTeam.where((p) {
+        final stats = _state.bowlerStats[p.id];
+        if (stats != null && !stats.canBowlMore) return false;
+        if (p.id == previousBowlerId) return false;
+        return true;
+      }).toList();
+    }
+
+    if (eligible.isEmpty) {
+      // Last resort: anyone who hasn't bowled 4 overs
+      eligible = _bowlingTeam.where((p) {
+        final stats = _state.bowlerStats[p.id];
+        return stats == null || stats.canBowlMore;
+      }).toList();
+    }
+
+    // Sort by suitability for phase
+    eligible.sort((a, b) {
+      double scoreA = _bowlerPhaseScore(a, phase);
+      double scoreB = _bowlerPhaseScore(b, phase);
+      return scoreB.compareTo(scoreA);
+    });
+
+    return eligible.first;
+  }
+
+  double _bowlerPhaseScore(Player p, MatchPhase phase) {
+    if (p.bowlingStyle.isPace) {
+      switch (phase) {
+        case MatchPhase.powerplay:
+          return (p.bowlNewBall + p.bowlPace + p.bowlSwing) / 3;
+        case MatchPhase.middle:
+          return (p.bowlAccuracy + p.bowlVariation) / 2;
+        case MatchPhase.death:
+          return (p.bowlDeath + p.bowlYorker + p.bowlSlowerBall) / 3;
+      }
+    } else {
+      switch (phase) {
+        case MatchPhase.powerplay:
+          return p.bowlSpinAccuracy * 0.6;
+        case MatchPhase.middle:
+          return (p.bowlMiddleOvers + p.bowlSpinAccuracy + p.bowlFlight) / 3;
+        case MatchPhase.death:
+          return p.bowlSpinAccuracy * 0.5;
+      }
+    }
+  }
+
+  BallResult _simulateBall(Player batter, Player bowler, int over) {
+    final phase = MatchPhaseExt.fromOver(over);
+
+    // Step 1: Calculate all probabilities
+    double wpBase = _calcWicketProbBase(batter);
+    double wpAttr = _applyAttributeFactors(wpBase, batter, bowler);
+    double wpPhase = _applyPhaseModifier(wpAttr, batter, phase);
+    double wpState = _applyBatterStateModifier(wpPhase, batter);
+    double wpPressure = _applyPressureModifier(wpState, batter);
+    double wpFinal = _applyFormModifier(wpPressure, batter, bowler);
+    wpFinal = wpFinal.clamp(0.01, 0.35);
+
+    double p4 = _calcBoundaryProb(batter, bowler, phase);
+    double p6 = _calcSixProb(batter, phase);
+
+    double aggrMod = (batter.batAggression - 50) / 200;
+    double pDot = 0.40 * (1 - aggrMod) * (bowler.bowlAccuracy / 100);
+    double pSingle = (0.245 * (batter.batBaseSR / 125)).clamp(0.15, 0.32);
+    double pTwo = (0.080 * (batter.batBaseSR / 125)).clamp(0.04, 0.12);
+    double teamFieldAvg = _bowlingTeam.map((p) => p.fieldCatching).reduce((a, b) => a + b) / _bowlingTeam.length;
+    double pThree = 0.008 * (batter.batRunning / 60) * (1 - teamFieldAvg / 100);
+    double pExtra = (1 - bowler.bowlAccuracy / 100) * 0.055;
+
+    // Apply pitch modifiers
+    _applyPitchModifiers(bowler, (wp, b4, b6) {
+      wpFinal *= wp;
+      p4 *= b4;
+      p6 *= b6;
+    });
+
+    // Apply situation modifiers
+    if (_state.wickets >= 7) {
+      pDot *= 1.10;
+      wpFinal *= 1.30;
+    } else if (_target != null) {
+      final requiredRR = _calcRequiredRR();
+      if (requiredRR > _state.currentRunRate + 2) {
+        p6 *= 1.20;
+        pDot *= 0.85;
+      }
+    }
+
+    // Apply weather
+    // (handled within matchup_factor already)
+
+    // Normalize
+    double total = wpFinal + pDot + pSingle + pTwo + pThree + p4 + p6 + pExtra;
+    wpFinal /= total;
+    pDot /= total;
+    pSingle /= total;
+    pTwo /= total;
+    pThree /= total;
+    p4 /= total;
+    p6 /= total;
+    pExtra /= total;
+
+    // Roll
+    double rand = _rng.nextDouble();
+    double cumulative = 0;
+
+    BallOutcome outcome;
+    int runs;
+    ExtraType extraType = ExtraType.none;
+    WicketType? wicketType;
+    String? fielderId;
+    String? dismissedId;
+
+    cumulative += wpFinal;
+    if (rand < cumulative) {
+      outcome = BallOutcome.wicket;
+      runs = 0;
+      wicketType = _resolveWicketType(bowler);
+      dismissedId = batter.id;
+      if (wicketType == WicketType.caught) {
+        fielderId = _selectFielder();
+      }
+    } else {
+      cumulative += pDot;
+      if (rand < cumulative) {
+        outcome = BallOutcome.dot;
+        runs = 0;
+      } else {
+        cumulative += pSingle;
+        if (rand < cumulative) {
+          outcome = BallOutcome.single;
+          runs = 1;
+        } else {
+          cumulative += pTwo;
+          if (rand < cumulative) {
+            outcome = BallOutcome.two;
+            runs = 2;
+          } else {
+            cumulative += pThree;
+            if (rand < cumulative) {
+              outcome = BallOutcome.three;
+              runs = 3;
+            } else {
+              cumulative += p4;
+              if (rand < cumulative) {
+                outcome = BallOutcome.four;
+                runs = 4;
+              } else {
+                cumulative += p6;
+                if (rand < cumulative) {
+                  outcome = BallOutcome.six;
+                  runs = 6;
+                } else {
+                  outcome = BallOutcome.extra;
+                  runs = 1;
+                  extraType = _rng.nextBool() ? ExtraType.wide : ExtraType.noball;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    String commText = _commentary.generate(outcome, batter, bowler, _state, runs, wicketType);
+
+    return BallResult(
+      outcome: outcome,
+      runs: runs,
+      wicketType: wicketType,
+      fielderId: fielderId,
+      dismissedPlayerId: dismissedId,
+      extraType: extraType,
+      commentary: commText,
+    );
+  }
+
+  double _calcWicketProbBase(Player batter) {
+    final stats = _getSeasonStats(batter);
+    double avg = stats?['avg'] ?? _defaultAvg(batter);
+    double sr = stats?['sr'] ?? _defaultSR(batter);
+    if (avg <= 0) avg = 10;
+    if (sr <= 0) sr = 80;
+    return 34.71 / (avg * sr / 100);
+  }
+
+  Map<String, double>? _getSeasonStats(Player batter) {
+    // Use default position-based stats for now
+    return null;
+  }
+
+  double _defaultAvg(Player batter) {
+    switch (batter.batPositionPref) {
+      case BatPositionPref.opener: return 25;
+      case BatPositionPref.top: return 22;
+      case BatPositionPref.middle: return 18;
+      case BatPositionPref.lower: return 12;
+      case BatPositionPref.tail: return 6;
+    }
+  }
+
+  double _defaultSR(Player batter) {
+    switch (batter.batPositionPref) {
+      case BatPositionPref.opener: return 125;
+      case BatPositionPref.top: return 120;
+      case BatPositionPref.middle: return 115;
+      case BatPositionPref.lower: return 105;
+      case BatPositionPref.tail: return 80;
+    }
+  }
+
+  double _applyAttributeFactors(double wpBase, Player batter, Player bowler) {
+    double concFactor = pow(80 / batter.batConcentration, 0.5).toDouble();
+    double accFactor = bowler.bowlAccuracy / 80;
+    double matchup = _calcMatchupFactor(batter, bowler);
+    double paceFactor = 1.0;
+    if (bowler.bowlingStyle.isPace && bowler.bowlPace > 75) {
+      paceFactor = 1.0 + (bowler.bowlPace - 75) / 500;
+    }
+    double expFactor = 0.85 + (batter.experience / 667);
+
+    return wpBase * concFactor * accFactor * matchup * paceFactor * expFactor;
+  }
+
+  double _calcMatchupFactor(Player batter, Player bowler) {
+    if (bowler.bowlingStyle.isPace) {
+      if (_weather == Weather.overcast || bowler.bowlSwing > 60) {
+        return 1.0 + ((80 - batter.batVsSwing) / 400);
+      } else {
+        return 1.0 + ((80 - batter.batVsSeam) / 400);
+      }
+    } else {
+      return 1.0 + ((80 - batter.batVsSpin) / 400);
+    }
+  }
+
+  double _applyPhaseModifier(double wp, Player batter, MatchPhase phase) {
+    switch (phase) {
+      case MatchPhase.powerplay:
+        return wp * 0.88 * (1 - (batter.batPowerplay - 50) / 500);
+      case MatchPhase.middle:
+        return wp;
+      case MatchPhase.death:
+        return wp * 1.18 * (1 - (batter.batDeath - 50) / 500);
+    }
+  }
+
+  double _applyBatterStateModifier(double wp, Player batter) {
+    final stats = _state.batterStats[batter.id];
+    final ballsFaced = stats?.ballsFaced ?? 0;
+    if (ballsFaced <= 5) return wp * 1.45;
+    if (ballsFaced <= 20) return wp * 1.0;
+    if (ballsFaced <= 40) return wp * 0.88;
+    return wp * 0.82;
+  }
+
+  double _applyPressureModifier(double wp, Player batter) {
+    bool isCrucial = _state.wickets >= 7;
+    if (_target != null) {
+      final ballsRemaining = 120 - _state.legalDeliveries;
+      final requiredRR = _calcRequiredRR();
+      if (requiredRR > 10 && ballsRemaining < 24) isCrucial = true;
+    }
+    if (!isCrucial) return wp;
+
+    double pressFactor = 0.75 + (batter.pressureHandling / 400);
+    return wp * pressFactor;
+  }
+
+  double _applyFormModifier(double wp, Player batter, Player bowler) {
+    return wp * (1 + (50 - batter.form) / 200) * (1 + (bowler.form - 50) / 200);
+  }
+
+  double _calcBoundaryProb(Player batter, Player bowler, MatchPhase phase) {
+    const baseBoundary = 0.125;
+    double batterFactor = pow(batter.batPower / 50, 0.6).toDouble();
+    double bowlerFactor = max(0.50, 1 - bowler.bowlAccuracy / 200);
+    double teamFieldAvg = _bowlingTeam.map((p) => p.fieldCatching).reduce((a, b) => a + b) / _bowlingTeam.length;
+    double fieldFactor = 1.0 - (teamFieldAvg - 50) / 500;
+
+    double p4 = baseBoundary * batterFactor * bowlerFactor * fieldFactor;
+
+    switch (phase) {
+      case MatchPhase.powerplay: p4 *= 1.15; break;
+      case MatchPhase.death: p4 *= 1.10; break;
+      default: break;
+    }
+
+    return p4;
+  }
+
+  double _calcSixProb(Player batter, MatchPhase phase) {
+    const baseSix = 0.080;
+    double batterSixFactor = pow(batter.batPower / 50, 0.8).toDouble() * pow(batter.batAggression / 50, 0.3).toDouble();
+    double phaseFactor;
+    switch (phase) {
+      case MatchPhase.powerplay: phaseFactor = 0.85; break;
+      case MatchPhase.middle: phaseFactor = 0.80; break;
+      case MatchPhase.death: phaseFactor = 1.40; break;
+    }
+
+    return min(baseSix * batterSixFactor * phaseFactor, 0.18);
+  }
+
+  void _applyPitchModifiers(Player bowler, void Function(double wp, double b4, double b6) apply) {
+    switch (_pitchType) {
+      case PitchType.flat:
+        apply(0.90, 1.08, 1.05);
+        break;
+      case PitchType.seam:
+        apply(bowler.bowlingStyle.isPace ? 1.20 : 0.85, 1.0, 1.0);
+        break;
+      case PitchType.spin:
+        apply(bowler.bowlingStyle.isSpin ? 1.20 : 0.85, 1.0, 1.0);
+        break;
+      case PitchType.paceFriendly:
+        apply(bowler.bowlingStyle.isPace ? 1.15 : 0.90, 0.95, 0.95);
+        break;
+    }
+  }
+
+  double _calcRequiredRR() {
+    if (_target == null) return 0;
+    final runsNeeded = _target! - _state.totalRuns;
+    final ballsRemaining = 120 - _state.legalDeliveries;
+    if (ballsRemaining <= 0) return 999;
+    return (runsNeeded / (ballsRemaining / 6));
+  }
+
+  WicketType _resolveWicketType(Player bowler) {
+    double teamFieldAvg = _bowlingTeam.map((p) => p.fieldCatching).reduce((a, b) => a + b) / _bowlingTeam.length;
+    double rawBowled = bowler.bowlAccuracy * 0.25;
+    double rawCaught = (teamFieldAvg + bowler.bowlAccuracy) * 0.35;
+    double rawLBW = bowler.bowlSeam * 0.15;
+    double rawRunOut = (1 - teamFieldAvg / 100) * 10;
+    double rawStumped = 0;
+    double rawCaughtBehind = 0;
+
+    if (bowler.bowlingStyle.isSpin) {
+      final keeper = _bowlingTeam.firstWhere((p) => p.role == PlayerRole.keeper,
+          orElse: () => _bowlingTeam.first);
+      rawStumped = keeper.keepStumping * bowler.bowlFlight * 0.001;
+    }
+    if (bowler.bowlingStyle.isPace) {
+      final keeper = _bowlingTeam.firstWhere((p) => p.role == PlayerRole.keeper,
+          orElse: () => _bowlingTeam.first);
+      rawCaughtBehind = bowler.bowlSwing * keeper.keepStumping * 0.0005;
+    }
+
+    double total = rawBowled + rawCaught + rawLBW + rawRunOut + rawStumped + rawCaughtBehind;
+    double rand = _rng.nextDouble() * total;
+
+    double cum = rawBowled;
+    if (rand < cum) return WicketType.bowled;
+    cum += rawCaught;
+    if (rand < cum) return WicketType.caught;
+    cum += rawLBW;
+    if (rand < cum) return WicketType.lbw;
+    cum += rawRunOut;
+    if (rand < cum) return WicketType.runout;
+    cum += rawStumped;
+    if (rand < cum) return WicketType.stumped;
+    return WicketType.caughtBehind;
+  }
+
+  String _selectFielder() {
+    double total = 0;
+    for (final p in _bowlingTeam) {
+      total += p.fieldCatching;
+    }
+    double rand = _rng.nextDouble() * total;
+    double cum = 0;
+    for (final p in _bowlingTeam) {
+      cum += p.fieldCatching;
+      if (rand < cum) return p.id;
+    }
+    return _bowlingTeam.first.id;
+  }
+
+  void _applyBallResult(BallResult result, Player batter, Player bowler, OverSummary overSummary) {
+    final batterStat = _state.batterStats[batter.id]!;
+    final bowlerStat = _state.bowlerStats[bowler.id]!;
+
+    if (result.extraType == ExtraType.none) {
+      batterStat.ballsFaced++;
+    }
+
+    int runsToAdd = result.runs;
+    _state.totalRuns += runsToAdd;
+    _state.partnershipRuns += runsToAdd;
+    _state.partnershipBalls++;
+
+    if (result.outcome == BallOutcome.extra) {
+      _state.extras += result.runs;
+      bowlerStat.runsConceded += result.runs;
+      bowlerStat.extras++;
+    } else {
+      batterStat.runs += result.runs;
+      bowlerStat.runsConceded += result.runs;
+
+      if (result.extraType == ExtraType.none) {
+        bowlerStat.ballsBowled++;
+      }
+
+      if (result.outcome == BallOutcome.dot) {
+        bowlerStat.dots++;
+      } else if (result.outcome == BallOutcome.four) {
+        batterStat.fours++;
+        bowlerStat.fours++;
+      } else if (result.outcome == BallOutcome.six) {
+        batterStat.sixes++;
+        bowlerStat.sixes++;
+      }
+    }
+
+    // Handle wicket
+    if (result.outcome == BallOutcome.wicket) {
+      batterStat.isOut = true;
+      batterStat.dismissalType = result.wicketType;
+      batterStat.bowlerOnDismissal = bowler.id;
+      bowlerStat.wickets++;
+      _state.wickets++;
+
+      // Record partnership
+      if (_state.partnerships.isNotEmpty) {
+        _state.partnerships.last.runs = _state.partnershipRuns;
+        _state.partnerships.last.balls = _state.partnershipBalls;
+      }
+
+      // Bring next batter
+      if (_state.nextBatterIndex < _battingOrder.length && _state.wickets < 10) {
+        final nextBatter = _battingTeam[_battingOrder[_state.nextBatterIndex]];
+        _state.batterStats[nextBatter.id] = BatterInningsStats(playerId: nextBatter.id);
+        _state.currentBatterIndex = _state.nextBatterIndex;
+        _state.nextBatterIndex++;
+
+        _state.partnershipRuns = 0;
+        _state.partnershipBalls = 0;
+        _state.partnerships.add(PartnershipEntry(
+          batter1Id: _getNonStriker().id,
+          batter2Id: nextBatter.id,
+          wicket: _state.wickets + 1,
+        ));
+      }
+    }
+
+    // Rotate strike on odd runs
+    if (result.runs % 2 == 1) {
+      _rotateStrike();
+    }
+  }
+
+  void _rotateStrike() {
+    final temp = _state.currentBatterIndex;
+    _state.currentBatterIndex = _state.nonStrikerIndex;
+    _state.nonStrikerIndex = temp;
+  }
+
+  MatchResult simulateMatch({
+    required List<Player> team1Players,
+    required List<Player> team2Players,
+    required List<int> team1BattingOrder,
+    required List<int> team2BattingOrder,
+    required String team1Id,
+    required String team2Id,
+    required String battingFirstId,
+    required PitchType pitchType,
+    required Weather weather,
+    required bool isTeam1Home,
+    int? seed,
+  }) {
+    final battingFirst = battingFirstId == team1Id;
+
+    // First innings
+    final innings1 = simulateInnings(
+      battingTeam: battingFirst ? team1Players : team2Players,
+      battingOrder: battingFirst ? team1BattingOrder : team2BattingOrder,
+      bowlingTeam: battingFirst ? team2Players : team1Players,
+      pitchType: pitchType,
+      weather: weather,
+      isHomeTeam: battingFirst ? isTeam1Home : !isTeam1Home,
+      seed: seed,
+    );
+
+    // Second innings
+    final innings2 = simulateInnings(
+      battingTeam: battingFirst ? team2Players : team1Players,
+      battingOrder: battingFirst ? team2BattingOrder : team1BattingOrder,
+      bowlingTeam: battingFirst ? team1Players : team2Players,
+      pitchType: pitchType,
+      weather: weather,
+      isHomeTeam: battingFirst ? !isTeam1Home : isTeam1Home,
+      target: innings1.totalRuns + 1,
+      seed: seed != null ? seed + 1 : null,
+    );
+
+    // Determine winner
+    String winnerId;
+    int margin;
+    WinType winType;
+
+    final firstTeamId = battingFirst ? team1Id : team2Id;
+    final secondTeamId = battingFirst ? team2Id : team1Id;
+
+    if (innings2.totalRuns > innings1.totalRuns) {
+      winnerId = secondTeamId;
+      margin = 10 - innings2.wickets;
+      winType = WinType.wickets;
+    } else if (innings1.totalRuns > innings2.totalRuns) {
+      winnerId = firstTeamId;
+      margin = innings1.totalRuns - innings2.totalRuns;
+      winType = WinType.runs;
+    } else {
+      // Tie — in a full game would go to super over, simplified for now
+      winnerId = _rng.nextBool() ? team1Id : team2Id;
+      margin = 0;
+      winType = WinType.superOver;
+    }
+
+    // Generate player stats
+    final playerStats = <PlayerMatchStats>[];
+    _generatePlayerStats(playerStats, innings1, innings2, battingFirst ? team1Id : team2Id);
+    _generatePlayerStats(playerStats, innings2, innings1, battingFirst ? team2Id : team1Id);
+
+    return MatchResult(
+      innings1: innings1,
+      innings2: innings2,
+      winnerTeamId: winnerId,
+      winMargin: margin,
+      winType: winType,
+      playerStats: playerStats,
+    );
+  }
+
+  void _generatePlayerStats(List<PlayerMatchStats> stats, InningsState batting, InningsState bowling, String teamId) {
+    for (final entry in batting.batterStats.entries) {
+      final bs = entry.value;
+      final bw = bowling.bowlerStats[entry.key];
+      stats.add(PlayerMatchStats(
+        playerId: entry.key,
+        matchId: '',
+        runsScored: bs.runs,
+        ballsFaced: bs.ballsFaced,
+        foursHit: bs.fours,
+        sixesHit: bs.sixes,
+        howDismissed: bs.isOut
+            ? DismissalType.values[bs.dismissalType?.index ?? 0]
+            : DismissalType.notout,
+        wicketsTaken: bw?.wickets ?? 0,
+        runsConceded: bw?.runsConceded ?? 0,
+        ballsBowled: bw?.ballsBowled ?? 0,
+        playerRating: _calcRating(bs, bw),
+      ));
+    }
+  }
+
+  double _calcRating(BatterInningsStats bat, BowlerInningsStats? bowl) {
+    double rating = 5.0;
+    // Batting contribution
+    rating += (bat.runs / 20).clamp(0, 2.5);
+    if (bat.runs >= 50) rating += 1.0;
+    if (bat.strikeRate > 150 && bat.ballsFaced > 10) rating += 0.5;
+    // Bowling contribution
+    if (bowl != null) {
+      rating += (bowl.wickets * 0.8).clamp(0, 2.0);
+      if (bowl.economy < 7 && bowl.ballsBowled > 12) rating += 0.5;
+    }
+    return rating.clamp(1.0, 10.0);
+  }
+}
+
+class CommentaryEngine {
+  final Random _rng = Random();
+
+  final _dotTemplates = [
+    'Good length from {bowler}. {batter} defends solidly.',
+    '{batter} beaten outside off stump. Dot ball.',
+    'Tight line from {bowler}, pushed to mid-on. No run.',
+    '{batter} plays and misses at a delivery from {bowler}.',
+    'Well bowled by {bowler}. {batter} cramped for room.',
+  ];
+
+  final _singleTemplates = [
+    '{batter} works it through mid-wicket. They cross for one.',
+    'Driven to cover, sharp single taken.',
+    'Flicked off the pads, one run.',
+    '{batter} pushes into the gap, quick single.',
+  ];
+
+  final _twoTemplates = [
+    '{batter} drives through the gap. Quick running, two taken.',
+    'Pulled to deep mid-wicket. They come back for two.',
+    'Cut away square, excellent running. Two runs.',
+  ];
+
+  final _threeTemplates = [
+    '{batter} finds the gap! Outstanding running, three taken!',
+    'Misfield! They sneak in for three. Pressure on the fielding side.',
+  ];
+
+  final _fourTemplates = [
+    'FOUR! {batter} drives through the covers beautifully!',
+    'FOUR! Pulled powerfully through mid-wicket!',
+    'FOUR! Swept hard, beats the fielder!',
+    'FOUR! Edged and it races to the third man boundary!',
+    'FOUR! {batter} smashes {bowler} through extra cover!',
+  ];
+
+  final _sixTemplates = [
+    'SIX! {batter} launches {bowler} over long-on!',
+    'SIX! Down the ground, enormous hit!',
+    'SIX! {batter} goes over the top! Massive!',
+    'SIX! Scooped over fine leg! Audacious from {batter}!',
+    'SIX! {bowler} is deposited into the stands!',
+  ];
+
+  final _wicketTemplates = {
+    WicketType.bowled: [
+      'BOWLED! {bowler} cleans up {batter}! The stumps are shattered!',
+      'BOWLED HIM! {batter} misses completely, the bails fly off!',
+      'What a delivery from {bowler}! {batter} is bowled through the gate!',
+    ],
+    WicketType.caught: [
+      'CAUGHT! {batter} finds the fielder! {bowler} strikes!',
+      'OUT! {batter} holes out! A mistimed shot and it\'s a simple catch!',
+      'TAKEN! Superb catch! {batter} has to walk back!',
+    ],
+    WicketType.lbw: [
+      'LBW! Trapped by {bowler}! {batter} is pinned on the crease!',
+      'OUT! Plumb in front! {bowler} gets {batter} leg before!',
+    ],
+    WicketType.runout: [
+      'RUN OUT! Direct hit! {batter} was short of the crease!',
+      'RUN OUT! Brilliant fielding! {batter} is caught short!',
+    ],
+    WicketType.stumped: [
+      'STUMPED! Lightning quick behind the stumps! {batter} was dancing down!',
+      'STUMPED! {batter} came too far forward and the keeper whips off the bails!',
+    ],
+    WicketType.caughtBehind: [
+      'CAUGHT BEHIND! Thin edge from {batter}! {bowler} gets the breakthrough!',
+      'OUT! Feathered to the keeper! {batter} has to go!',
+    ],
+  };
+
+  final _extraTemplates = [
+    'Wide! Drifting down leg side. An extra run.',
+    'No ball! {bowler} overstepped. Free hit coming up!',
+  ];
+
+  String generate(BallOutcome outcome, Player batter, Player bowler, InningsState state, int runs, WicketType? wType) {
+    String template;
+    switch (outcome) {
+      case BallOutcome.dot:
+        template = _dotTemplates[_rng.nextInt(_dotTemplates.length)];
+        break;
+      case BallOutcome.single:
+        template = _singleTemplates[_rng.nextInt(_singleTemplates.length)];
+        break;
+      case BallOutcome.two:
+        template = _twoTemplates[_rng.nextInt(_twoTemplates.length)];
+        break;
+      case BallOutcome.three:
+        template = _threeTemplates[_rng.nextInt(_threeTemplates.length)];
+        break;
+      case BallOutcome.four:
+        template = _fourTemplates[_rng.nextInt(_fourTemplates.length)];
+        break;
+      case BallOutcome.six:
+        template = _sixTemplates[_rng.nextInt(_sixTemplates.length)];
+        break;
+      case BallOutcome.wicket:
+        final templates = _wicketTemplates[wType] ?? _wicketTemplates[WicketType.caught]!;
+        template = templates[_rng.nextInt(templates.length)];
+        break;
+      case BallOutcome.extra:
+        template = _extraTemplates[_rng.nextInt(_extraTemplates.length)];
+        break;
+    }
+
+    return template
+        .replaceAll('{batter}', batter.shortName)
+        .replaceAll('{bowler}', bowler.shortName)
+        .replaceAll('{team_total}', '${state.totalRuns}');
+  }
+}
